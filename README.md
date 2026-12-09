@@ -73,7 +73,9 @@ keyholder doctor
 
 Before `keyholder grants` returns anything, edit `/etc/keyholder/policy.yaml` (the installer drops in `packaging/policy.example.yaml` as a starting point) and `sudo systemctl restart keyholder.service`.
 
-Full usage: `sudo packaging/install.sh [--client-user USER] [--bws-token-file PATH] [--no-start]`.
+Full usage: `sudo packaging/install.sh [--client-user USER] [--bws-token-file PATH] [--secret-writer-token-file PATH|-] [--no-start]`.
+
+`--secret-writer-token-file` is optional and opt-in: it encrypts a **separate**, project-scoped writer machine-account token (`-` reads it from stdin) to `/etc/keyholder-secret-writer/bws-create-access-token.cred` and installs the isolated `keyholder-secret-writer.service` (own user, policy, socket, audit). The writer unit is installed only when that credential exists; without it any stale writer unit is removed and `keyholder.service` is unchanged. The main service never loads a write token, and any old `keyholder.service.d/bws-write-token.conf` drop-in is removed. See [docs/create-secret.md](docs/create-secret.md).
 
 <details>
 <summary>Manual install (what the script does)</summary>
@@ -281,6 +283,14 @@ keyholder run google-calendar-read --env GOOGLE_WORKSPACE_CLI_TOKEN --ttl 300 --
 keyholder grafana-projects
 keyholder grafana-import
 
+# Key names and IDs (never values) in the project aliases your policy allows
+keyholder secrets list [--project intake] [--json]
+
+# Create-only deposit via the isolated writer: value from stdin or a hidden
+# prompt, never argv (see docs/create-secret.md)
+keyholder secrets put HERMES_EXAMPLE --grant hermes-generated --reason "provision example" < value-file
+keyholder create-secret --grant hermes-generated --key HERMES_OTHER --reason "provision" -- openssl rand -hex 32
+
 # Revoke an outstanding lease
 keyholder revoke lease_abc123def --reason "no longer needed"
 
@@ -305,6 +315,7 @@ keyholder doctor
 - **Least privilege at every layer.** Grants are per-caller, per-profile, with a hard `max_ttl_seconds` cap and per-provider scope constraints (GitHub App permissions, AWS role ARNs, allowed proxy routes).
 - **Short-lived by default.** Tokens are minted with an expiry; leases are recorded so any credential can be revoked immediately without rotating the upstream key.
 - **The daemon never runs caller code.** It only mints credentials and forwards fixed, policy-defined requests. `keyholder run` executes the command client-side as the caller, so a grantee cannot use the daemon's identity to read the Bitwarden machine-account token, other credentials, the lease database, or the audit log. (Before this change `POST /v1/run` spawned the caller's argv inside `keyholder.service`; any grantee could read the BWS access token from `/run/credentials/keyholder.service/` — rotate that token on any host that ran an older daemon.)
+- **Names, not values; writes isolated.** `GET /v1/secrets` (policy `projects:` aliases plus a per-caller `list_secrets` allowlist, default deny) uses the Bitwarden SDK's value-free secret identifiers in a killable worker; values are never fetched, returned, or logged, and audit records only policy-known aliases. Writes live only in the separate `keyholder-secret-writer.service`, create-only, and refuse any destination equal to the read project or any declared `protected_projects`.
 - **Audit-first.** Every `grants`, `issue`, and `revoke` request writes a JSONL record to `/var/log/keyholder/audit.jsonl`. Fields matching secret-like names (`access_token`, `private_key`, `upstream_api_key`, `*_secret`, `*_token`) are rejected at write time, so a code bug can't leak a value into the log. Issues made by `keyholder run` are recorded with `"via":"cli-run"`; direct issues with `"via":"issue"`.
 - **Secretless static-key forwarding.** When explicitly enabled, the proxy binds only to an explicit loopback IP, accepts opaque expiring capabilities, checks exact methods and routes, rejects ambiguous HTTP framing and duplicate headers, strips caller authorization and both static and `Connection`-nominated hop-by-hop headers, disables redirects, and writes an audit attempt before dispatch plus exactly one completion/failure event without recording either credential. HTTPS upstreams are required unless insecure HTTP is explicitly enabled with the literal boolean `true` for controlled local testing. Request/response sizes, concurrent workers, total downstream request duration, and total upstream duration are bounded. The credential-bearing upstream operation runs in a short-lived worker process so an absolute deadline can terminate a trickling connection.
 - **Systemd hardening.** `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `MemoryDenyWriteExecute`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, `LockPersonality`.

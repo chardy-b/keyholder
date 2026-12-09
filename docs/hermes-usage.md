@@ -58,15 +58,35 @@ host, path, key, or project; never try to pass one, and never read the source
 file or Bitwarden directly. Authorization is a separate `operations` policy
 entry, not a grant, so `issue` and `run` cannot reach it.
 
-## Locally generated secrets
+## Secret names
 
-Only with operator approval and an installed isolated writer, use
-`keyholder create-secret --grant hermes-generated --key HERMES_EXAMPLE --reason 'Provision example' -- openssl rand -hex 32`.
-The trusted local generator must not leak its output; do not use shell
-substitution, secret arguments, or secrets in the reason. Only metadata or fixed
-errors are printed. See [create-secret.md](create-secret.md) for value semantics,
-separate service policy and limits. Never provision a write token on the normal
-daemon: generic `run` commands share its OS identity.
+`keyholder secrets list [--project ALIAS] [--json]` shows key names and IDs only,
+for project aliases the policy lists under your caller's `list_secrets` (default
+deny). Use it to check whether a key exists; it never returns values.
+
+## Creating secrets (create-only)
+
+Only with operator approval and an installed isolated writer. Prefer the
+generator form, so the value never enters the transcript at all:
+
+```bash
+keyholder create-secret --grant hermes-generated --key HERMES_EXAMPLE --reason 'Provision example' -- openssl rand -hex 32
+```
+
+To store a value the user supplies, let them type it at the hidden prompt, or pipe
+it from a file/command on stdin; never put it on the command line, in a URL, or in
+your own messages:
+
+```bash
+keyholder secrets put HERMES_EXAMPLE --grant hermes-generated --reason 'Provision example' < /path/to/private-file
+```
+
+Keys must start with the entry's `key_prefix` (e.g. `HERMES_`). An existing key
+is refused (409); there is no update. Only `{id, key}` or fixed errors are
+printed. The trusted generator must not leak its output; no shell substitution,
+secret arguments, or secrets in the reason. See [create-secret.md](create-secret.md).
+Never provision a write token on the normal daemon: writes belong only to the
+isolated writer service, so a compromise of the read daemon cannot create secrets.
 
 ## Google Workspace CLI
 

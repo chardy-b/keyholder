@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import grp
 import http.client
 import json
@@ -14,6 +15,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlencode
 
 from . import secret_create
 from .grafana_import import BoundedResult, run_bounded
@@ -56,17 +58,27 @@ def request(socket_path: str, method: str, path: str, payload: dict[str, Any] | 
 GENERATOR_TIMEOUT_SECONDS = 10.0
 CREATE_REPLY_TIMEOUT_SECONDS = secret_create.BODY_READ_SECONDS + secret_create.OPERATION_TIMEOUT_SECONDS + 15
 MAX_CREATE_REPLY_BYTES = 8192
+_MAX = secret_create.MAX_VALUE_BYTES
 CREATE_USAGE = (
     "usage: keyholder [--socket PATH] create-secret --grant NAME --key KEY --reason TEXT\n"
     "                 [--profile NAME] [--raw] -- GENERATOR [ARG ...]\n"
     "Runs GENERATOR locally (no shell, stdin/stderr discarded) and stores its stdout\n"
-    "(max 4096 bytes; one trailing LF removed unless --raw) as a new secret.\n"
+    f"(max {_MAX} bytes; one trailing LF removed unless --raw) as a new secret.\n"
+)
+PUT_USAGE = (
+    "usage: keyholder [--socket PATH] secrets put KEY --grant NAME --reason TEXT [--profile NAME] [--raw]\n"
+    "Reads the value from a hidden prompt (TTY) or stdin, never from arguments, and\n"
+    f"stores it as a new secret (create-only; max {_MAX} bytes; one trailing LF removed unless --raw).\n"
 )
 CREATE_MESSAGES = {
     "usage": "invalid create-secret arguments (see keyholder create-secret --help)",
     "generator_failed": "generator failed; nothing was sent",
     "generator_timeout": "generator timed out; nothing was sent",
-    "generator_too_large": "generator output exceeds 4096 bytes; nothing was sent",
+    "put_usage": "invalid secrets put arguments (see keyholder secrets put --help)",
+    "generator_too_large": f"generator output exceeds {_MAX} bytes; nothing was sent",
+    "value_too_large": f"value exceeds {_MAX} bytes; nothing was sent",
+    "value_invalid": "value is empty, contains NUL, or is not valid UTF-8; nothing was sent",
+    "value_unreadable": "could not read the value; nothing was sent",
     "generator_invalid": "generator output is empty, contains NUL, or is not valid UTF-8; nothing was sent",
     "connect_failed": "could not connect to the keyholder daemon; nothing was sent",
     "no_reply": "no valid reply from the keyholder daemon; the secret may exist, check before retrying",
@@ -81,8 +93,8 @@ class CreateSecretError(Exception):
         self.message = CREATE_MESSAGES.get(code, code)
 
 
-def _split_create_secret(argv: list[str]) -> tuple[str, list[str]] | None:
-    """If argv is ``[--socket PATH] create-secret ...`` return (socket, rest)."""
+def _split_create_secret(argv: list[str]) -> tuple[str, list[str], str] | None:
+    """If argv is ``[--socket PATH] create-secret|secrets put ...`` return (socket, rest, command)."""
     socket_path, i = DEFAULT_CREATE_SOCKET, 0
     while i < len(argv):
         if argv[i] == "--socket" and i + 1 < len(argv):
@@ -92,8 +104,70 @@ def _split_create_secret(argv: list[str]) -> tuple[str, list[str]] | None:
         else:
             break
     if i < len(argv) and argv[i] == "create-secret":
-        return socket_path, argv[i + 1:]
+        return socket_path, argv[i + 1:], "create-secret"
+    if argv[i:i + 2] == ["secrets", "put"]:
+        return socket_path, argv[i + 2:], "put"
     return None
+
+
+def parse_secrets_put(rest: list[str]) -> dict[str, Any]:
+    """``KEY --grant NAME --reason TEXT [--profile NAME] [--raw]``; anything else is a usage error."""
+    opts: dict[str, Any] = {"--raw": False}
+    keys: list[str] = []
+    i = 0
+    while i < len(rest):
+        name, eq, val = rest[i].partition("=")
+        if rest[i] == "--raw" and not opts["--raw"]:
+            opts["--raw"] = True
+        elif not rest[i].startswith("-"):
+            keys.append(rest[i])
+        elif name in ("--grant", "--reason", "--profile") and name not in opts:
+            if not eq:
+                if i + 1 >= len(rest):
+                    raise CreateSecretError("put_usage")
+                val, i = rest[i + 1], i + 1
+            opts[name] = val
+        else:
+            raise CreateSecretError("put_usage")
+        i += 1
+    opts.setdefault("--profile", "default")
+    if (
+        len(keys) != 1 or "--grant" not in opts or "--reason" not in opts
+        or not secret_create.KEY_RE.fullmatch(keys[0])
+        or not secret_create.GRANT_RE.fullmatch(opts["--grant"])
+        or not secret_create.PROFILE_RE.fullmatch(opts["--profile"])
+        or not secret_create.valid_reason(opts["--reason"])
+    ):
+        raise CreateSecretError("put_usage")
+    opts["--key"] = keys[0]
+    return opts
+
+
+def read_secret_value(stdin: Any = None, *, raw: bool = False, prompt: Callable[[str], str] | None = None) -> str:
+    """Value from a hidden prompt on a TTY, else from stdin; never from argv."""
+    stdin = stdin or sys.stdin
+    data: bytes | None = None
+    try:
+        if stdin.isatty():
+            data = (prompt or getpass.getpass)("Secret value (input hidden): ").encode("utf-8", "surrogateescape")
+        else:
+            data = stdin.buffer.read(_MAX + 2)
+    except BaseException:  # noqa: BLE001 - EOF/^C/decode errors: the message would echo input
+        data = None
+    if data is None:
+        raise CreateSecretError("value_unreadable")
+    if not raw and data.endswith(b"\n"):
+        data = data[:-1]
+    if len(data) > _MAX:
+        raise CreateSecretError("value_too_large")
+    text: str | None = None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    if text is None or not secret_create.valid_value(text):
+        raise CreateSecretError("value_invalid")
+    return text
 
 
 def parse_create_secret(rest: list[str]) -> tuple[dict[str, Any], list[str]]:
@@ -195,13 +269,17 @@ def validate_create_reply(status: int, raw: bytes, key: str) -> dict[str, str]:
     raise CreateSecretError("no_reply")
 
 
-def run_create_secret(socket_path: str, rest: list[str]) -> int:
+def run_create_secret(socket_path: str, rest: list[str], mode: str = "create-secret") -> int:
     try:
         if rest in (["--help"], ["-h"]):
-            sys.stdout.write(CREATE_USAGE)
+            sys.stdout.write(PUT_USAGE if mode == "put" else CREATE_USAGE)
             return 0
-        opts, command = parse_create_secret(rest)
-        value = generate_value(command, raw=opts["--raw"])
+        if mode == "put":
+            opts = parse_secrets_put(rest)
+            value = read_secret_value(raw=opts["--raw"])
+        else:
+            opts, command = parse_create_secret(rest)
+            value = generate_value(command, raw=opts["--raw"])
         body = json.dumps({"grant": opts["--grant"], "key": opts["--key"], "value": value, "reason": opts["--reason"], "profile": opts["--profile"]}, ensure_ascii=False).encode("utf-8")
         del value
         status, raw = _post_create(socket_path, body)
@@ -225,6 +303,8 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run"); r.add_argument("grant"); r.add_argument("--env", required=True, dest="env_var"); r.add_argument("--ttl", type=int, default=None); r.add_argument("--reason", required=True); r.add_argument("--profile", default="default")
     gp = sub.add_parser("grafana-projects"); gp.add_argument("--profile", default="default")
     gi = sub.add_parser("grafana-import"); gi.add_argument("--profile", default="default")
+    sec = sub.add_parser("secrets", help="list secret names (secrets put is parsed separately, see secrets put --help)").add_subparsers(dest="secrets_cmd", required=True)
+    sl = sec.add_parser("list"); sl.add_argument("--project", default=None); sl.add_argument("--json", action="store_true")
     sub.add_parser("create-secret", help="store a locally generated value as a new secret (parsed separately, see create-secret --help)", add_help=False)
     rv = sub.add_parser("revoke"); rv.add_argument("lease_id"); rv.add_argument("--reason", default="manual revoke")
     sub.add_parser("doctor")
@@ -434,8 +514,13 @@ def main(argv: list[str] | None = None) -> int:
     split = _split_create_secret(argv)
     if split is not None:
         return run_create_secret(*split)
-    if "create-secret" in argv[:argv.index("--") if "--" in argv else len(argv)]:
+    head = argv[:argv.index("--") if "--" in argv else len(argv)]
+    if "create-secret" in head:
         print(f"keyholder: {CREATE_MESSAGES['usage']}", file=sys.stderr)
+        return 2
+    if "put" in head and "secrets" in head:
+        # Never let argparse echo stray arguments: one may be a mistyped value.
+        print(f"keyholder: {CREATE_MESSAGES['put_usage']}", file=sys.stderr)
         return 2
     parser = build_parser()
     try:
@@ -472,6 +557,15 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(request(args.socket, "POST", "/v1/revoke", {"lease_id":args.lease_id, "reason":args.reason})))
         elif args.cmd == "doctor":
             return run_doctor(args.socket)
+        elif args.cmd == "secrets":
+            if extra:
+                raise RuntimeError("secrets list takes only --project ALIAS and --json")
+            data = request(args.socket, "GET", "/v1/secrets" + ("?" + urlencode({"project": args.project}) if args.project else ""))
+            if args.json:
+                print(json.dumps(data.get("secrets", []), sort_keys=True))
+            else:
+                for item in data.get("secrets", []):
+                    print(f"{item['key']:<40} {item['id']}  {item['project']}")
         return 0
     except Exception as exc:
         print(f"keyholder: {exc}", file=sys.stderr)

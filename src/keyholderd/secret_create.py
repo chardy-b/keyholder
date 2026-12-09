@@ -11,7 +11,7 @@ from typing import Any, Callable
 from .audit import write_audit_event
 from .bitwarden import BwsResolver, ImportedSecret
 from .grafana_import import _canonical_uuid, _no_duplicate_keys
-from .policy import secret_creates_for_caller
+from .policy import PolicyError, protected_projects, secret_creates_for_caller
 from .worker import run_forked
 
 LOG = logging.getLogger(__name__)
@@ -21,10 +21,10 @@ OPERATION = "secret_create"
 # Separately named systemd credential; there is deliberately no fallback to the
 # read-path ``bws-access-token`` / BWS_ACCESS_TOKEN_FILE.
 CREDENTIAL_NAME = "bws-create-access-token"
-MAX_VALUE_BYTES = 4096
+MAX_VALUE_BYTES = 16 * 1024
 MAX_REASON_CHARS = 200
-# A 4 KiB value JSON-escapes to at most ~24 KiB (\u00XX per byte) plus the other fields.
-MAX_BODY_BYTES = 32768
+# A 16 KiB value JSON-escapes to at most 96 KiB (\u00XX per byte) plus the other fields.
+MAX_BODY_BYTES = 6 * MAX_VALUE_BYTES + 4096
 BODY_READ_SECONDS = 5.0
 OPERATION_TIMEOUT_SECONDS = 60.0
 MAX_WORKER_REPLY_BYTES = 4096
@@ -49,6 +49,7 @@ ERRORS: dict[str, tuple[int, str, str]] = {
     "auth_failed": (502, "bitwarden authentication failed; nothing was written", "not_written"),
     "project_unavailable": (502, "destination project is not accessible; nothing was written", "not_written"),
     "project_mismatch": (503, "destination project does not match policy; nothing was written", "not_written"),
+    "project_protected": (503, "destination is a protected read project; nothing was written", "not_written"),
     "lookup_failed": (502, "bitwarden lookup failed; nothing was written", "not_written"),
     "already_exists": (409, "a secret with this key already exists; nothing was written", "not_written"),
     "write_ambiguous": (502, "write outcome unknown; the secret may exist, check before retrying", "unknown"),
@@ -122,8 +123,55 @@ def valid_value(value: object) -> bool:
     return 0 < size <= MAX_VALUE_BYTES
 
 
+def _parse_entry(entry: Any) -> CreateGrant | None:
+    if (
+        not isinstance(entry, dict)
+        or set(entry) - _ENTRY_KEYS
+        or not isinstance(entry.get("name"), str)
+        or not GRANT_RE.fullmatch(entry["name"])
+        or not _canonical_uuid(entry.get("project_id"))
+        or not isinstance(entry.get("key_prefix"), str)
+        or not _PREFIX_RE.fullmatch(entry["key_prefix"])
+        or (entry.get("organization_id") is not None and not _canonical_uuid(entry["organization_id"]))
+    ):
+        return None
+    return CreateGrant(entry["name"], entry["project_id"], entry["key_prefix"], entry.get("organization_id"))
+
+
+def validate_writer_policy(config: dict[str, Any], main_config: dict[str, Any] | None = None) -> None:
+    """Startup/install check: fail closed unless every create entry is well-formed and
+    targets a project outside the protected (read) set. Messages carry no IDs."""
+    declared = config.get("protected_projects")
+    if not isinstance(declared, list) or not declared or not all(_canonical_uuid(p) for p in declared):
+        raise PolicyError("writer policy requires protected_projects: a non-empty list of the read project UUID(s)")
+    paths = config.get("paths") if isinstance(config.get("paths"), dict) else {}
+    audit = paths.get("audit_log")
+    audit = os.path.normpath(audit) if isinstance(audit, str) and audit else ""
+    if not audit or audit == "/var/log/keyholder" or audit.startswith("/var/log/keyholder/"):
+        raise PolicyError("writer policy requires paths.audit_log outside /var/log/keyholder")
+    protected = protected_projects(config) | (protected_projects(main_config) if main_config else set())
+    for caller in config.get("callers", {}).values():
+        if not isinstance(caller, dict):
+            raise PolicyError("writer policy caller entries must be mappings")
+        profiles = caller.get("profiles", {})
+        for prof in (profiles.values() if isinstance(profiles, dict) else []):
+            entries = prof.get("secret_creates", []) if isinstance(prof, dict) else []
+            if not isinstance(entries, list):
+                raise PolicyError("secret_creates must be a list")
+            if entries and caller.get("uid_name") in ("keyholder", "root"):
+                raise PolicyError("secret_creates may not be granted to keyholder or root")
+            names = set()
+            for entry in entries:
+                grant = _parse_entry(entry)
+                if grant is None or grant.name in names:
+                    raise PolicyError("invalid or duplicate secret_creates entry")
+                names.add(grant.name)
+                if grant.project_id.lower() in protected:
+                    raise PolicyError(f"secret_creates entry {grant.name!r} targets a protected read project")
+
+
 def find_grant(config: dict[str, Any], caller: str, profile: str, name: str) -> CreateGrant:
-    if caller == "keyholder":  # generic run children have this identity too
+    if caller == "keyholder":  # the read daemon's own UID is never a writer caller
         raise SecretCreateError("not_authorized")
     entries: list[Any] = []
     try:
@@ -132,17 +180,13 @@ def find_grant(config: dict[str, Any], caller: str, profile: str, name: str) -> 
         entries = []
     if not entries:
         raise SecretCreateError("not_authorized")
-    entry = entries[0] if len(entries) == 1 else None  # duplicate names fail closed
-    if (
-        not isinstance(entry, dict)
-        or set(entry) - _ENTRY_KEYS
-        or not _canonical_uuid(entry.get("project_id"))
-        or not isinstance(entry.get("key_prefix"), str)
-        or not _PREFIX_RE.fullmatch(entry["key_prefix"])
-        or (entry.get("organization_id") is not None and not _canonical_uuid(entry["organization_id"]))
-    ):
+    grant = _parse_entry(entries[0]) if len(entries) == 1 else None  # duplicate names fail closed
+    declared = config.get("protected_projects")
+    if grant is None or not isinstance(declared, list) or not declared:
         raise SecretCreateError("not_configured")
-    return CreateGrant(name, entry["project_id"], entry["key_prefix"], entry.get("organization_id"))
+    if grant.project_id.lower() in protected_projects(config):
+        raise SecretCreateError("project_protected")
+    return grant
 
 
 def credential_path() -> str:

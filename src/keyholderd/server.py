@@ -9,14 +9,16 @@ import pwd
 import re
 import socket
 import socketserver
+import sys
 import grp
 import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
-from . import grafana_import, secret_create
+from . import grafana_import, secret_create, secret_list
 from .audit import write_audit_event
 from .bitwarden import BwsResolver
 from .leases import LeaseStore
@@ -133,6 +135,11 @@ def handle_grafana(config: dict[str, Any], caller: str, operation: str, raw_body
     return grafana_import.handle(config, audit, caller, operation, raw_body)
 
 
+def handle_list_secrets(config: dict[str, Any], caller: str, query: str) -> tuple[int, dict[str, Any]]:
+    _lease_db, audit = _audit_paths(config)
+    return secret_list.handle(config, audit, caller, query)
+
+
 def handle_secret_create(config: dict[str, Any], caller: str, raw_body: bytes | None) -> tuple[int, dict[str, Any]]:
     _lease_db, audit = _audit_paths(config)
     return secret_create.handle(config, audit, caller, raw_body)
@@ -180,7 +187,9 @@ def create_proxy_server(config: dict[str, Any]) -> ProxyHTTPServer:
 class KeyholderHandler(BaseHTTPRequestHandler):
     server: UnixHTTPServer
     def log_message(self, format: str, *args: Any) -> None:
-        if not self.server.secret_writer_only and getattr(self, "path", "") != secret_create.ROUTE:
+        path = getattr(self, "path", "")
+        # Never log the create route or caller-supplied listing query text.
+        if not self.server.secret_writer_only and path != secret_create.ROUTE and not path.startswith(secret_list.ROUTE):
             LOG.info(format, *args)
 
     def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
@@ -206,6 +215,16 @@ class KeyholderHandler(BaseHTTPRequestHandler):
         if self.server.secret_writer_only:
             self.close_connection = True
             self._send(404, {"error": "not found"})
+            return
+        url = urlsplit(self.path)
+        if url.path == secret_list.ROUTE:
+            try:
+                caller = self._caller()
+            except Exception:
+                LOG.error("peer credential lookup failed")
+                self._send(500, {"error": "internal error"})
+                return
+            self._send(*handle_list_secrets(self.server.config, caller, url.query))
             return
         try:
             if self.path.startswith("/v1/grants"):
@@ -299,6 +318,8 @@ def serve(config_path: str, socket_path: str, socket_group: str | None = None, *
     if secret_writer_only and (os.getuid() == 0 or pwd.getpwuid(os.getuid()).pw_name == "keyholder"):
         raise ServerError("secret writer requires a dedicated non-root user, not keyholder", 500)
     config = load_policy(config_path)
+    if secret_writer_only:
+        secret_create.validate_writer_policy(config)
     proxy_server = create_proxy_server(config) if not secret_writer_only and proxy_listener_enabled(config) else None
     proxy_thread = None
     if proxy_server is not None:
@@ -333,9 +354,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--socket-group", default=None)
     parser.add_argument("--log-level", default="INFO")
     parser.add_argument("--secret-writer-only", action="store_true", help="exclusive create-secret service; requires a separate OS identity and policy")
+    parser.add_argument("--check-config", action="store_true", help="with --secret-writer-only: validate the writer policy (and --main-config) and exit")
+    parser.add_argument("--main-config", default=None, help="main daemon policy whose read project the writer must never target")
     args = parser.parse_args(argv)
     configure_logging(args.log_level)
     service = "keyholder-secret-writer" if args.secret_writer_only else "keyholder"
+    if args.check_config:
+        if not args.secret_writer_only:
+            parser.error("--check-config requires --secret-writer-only")
+        try:
+            secret_create.validate_writer_policy(load_policy(args.config or f"/etc/{service}/policy.yaml"), load_policy(args.main_config) if args.main_config else None)
+        except Exception as exc:
+            print(f"keyholderd: writer policy rejected: {exc}", file=sys.stderr)
+            return 1
+        print("keyholderd: writer policy ok")
+        return 0
     serve(args.config or f"/etc/{service}/policy.yaml", args.socket or f"/run/{service}/keyholder.sock", args.socket_group, secret_writer_only=args.secret_writer_only)
     return 0
 

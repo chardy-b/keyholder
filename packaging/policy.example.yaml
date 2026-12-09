@@ -9,6 +9,11 @@ bitwarden:
 # A key: reference matches exactly within the configured Bitwarden project.
 # Use placeholders only; never commit a real ID or secret.
 
+# Aliases for Bitwarden projects whose key NAMES may be listed with
+# `keyholder secrets list` (GET /v1/secrets). Values are never returned.
+# projects:
+#   intake: "00000000-0000-0000-0000-000000000000"
+
 paths:
   leases_db: /var/lib/keyholder/leases.db
   audit_log: /var/log/keyholder/audit.jsonl
@@ -26,6 +31,8 @@ proxy:
 callers:
   hermes:
     uid_name: hermes
+    # Project aliases whose key names/IDs this caller may list; default deny.
+    # list_secrets: [intake]
     profiles:
       default:
         grants:

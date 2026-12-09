@@ -22,6 +22,8 @@ from keyholderd import cli, secret_create as sc, server
 from keyholderd.bitwarden import BwsResolver
 from keyholderd.policy import PolicyError, get_grant
 from test_bitwarden_import import FakeBitwardenInner, ORG, PROJECT, create_commands, secret_model
+
+READ_PROJECT = "66666666-6666-4666-8666-666666666666"
 from test_grafana_import_e2e import post, raw_exchange
 
 KEY = "HERMES_EXAMPLE"
@@ -35,6 +37,7 @@ def policy(tmp_path):
         "version": 1,
         "paths": {"audit_log": str(tmp_path / "audit.jsonl"), "leases_db": str(tmp_path / "leases.db")},
         "proxy": {"enabled": True},  # writer must ignore even an enabled proxy
+        "protected_projects": [READ_PROJECT],
         "callers": {"me": {"uid_name": pwd.getpwuid(os.getuid()).pw_name, "profiles": {"default": {
             "grants": [{"name": "fake", "provider": "fake", "ttl_seconds": 30}],
             "secret_creates": [{"name": "hermes-generated", "project_id": PROJECT, "organization_id": ORG, "key_prefix": "HERMES_"}],
@@ -86,7 +89,9 @@ def test_generator_unix_daemon_real_sdk_protocol_and_no_leaks(env, capsys, caplo
     assert env.inner.secrets[result["id"]].value == VALUE
     (create,) = create_commands(env.inner)
     assert create["secrets"]["create"] == {"key": KEY, "value": VALUE, "note": sc.NOTE, "organizationId": ORG, "projectIds": [PROJECT]}
-    assert env.inner.commands[-1] == {"secrets": {"get": {"id": result["id"]}}}
+    # Readback confirms id/key/project from value-free identifiers; no value is fetched.
+    assert "list" in env.inner.commands[-1]["secrets"]
+    assert not any("get" in c.get("secrets", {}) for c in env.inner.commands)
     events = [json.loads(line) for line in env.audit.read_text().splitlines()]
     assert [(e["phase"], e["reason"]) for e in events] == [("attempt", "attempt"), ("completed", "created")]
     for forbidden in (VALUE, REASON, KEY, "synthetic-writer-token"):
@@ -109,9 +114,13 @@ def test_real_cli_process_generator_socket_and_forked_sdk_worker(env, monkeypatc
                 assert command["secrets"]["create"]["note"] == sc.NOTE
                 assert VALUE not in os.environ.values()
             response = original(command_json)
-            if "get" in command.get("secrets", {}):
-                assert json.loads(response)["data"]["value"] == VALUE
+            if "create" in command.get("secrets", {}):
+                observed[8:9] = b"c"
+            if "list" in command.get("secrets", {}) and observed[8:9] == b"c":
+                assert VALUE not in response
                 observed[:8] = b"verified"
+            if "get" in command.get("secrets", {}):
+                observed[9:10] = b"g"
             return response
 
         monkeypatch.setattr(env.inner, "run_command", noisy_sdk)
@@ -120,7 +129,7 @@ def test_real_cli_process_generator_socket_and_forked_sdk_worker(env, monkeypatc
         assert child.returncode == 0, child.stderr
         assert json.loads(child.stdout)["key"] == KEY
         assert child.stderr == ""
-        assert observed[:8] == b"verified"
+        assert observed[:8] == b"verified" and observed[9:10] != b"g"
     captured = capfd.readouterr()
     assert VALUE not in child.stdout + child.stderr + captured.out + captured.err + env.audit.read_text()
 
@@ -156,7 +165,7 @@ def test_existing_key_conflicts_without_fetch_or_equality_oracle(env, existing_v
 
 @pytest.mark.parametrize("program,message", [
     ("import sys;print('private-output');sys.exit(1)", "generator failed"),
-    ("print('x'*4097)", "exceeds 4096"),
+    ("print('x'*16385)", "exceeds 16384"),
     ("import os;os.write(1,b'\\xff')", "not valid UTF-8"),
     ("import os;os.write(1,b'a\\x00b')", "contains NUL"),
     ("print()", "empty"),
@@ -182,7 +191,7 @@ def test_exact_value_semantics(data, raw, expected):
 
 @pytest.mark.parametrize("payload", [
     {"project_id": PROJECT}, {"token": "private-token"}, {"command": ["id"]},
-    {"value": ""}, {"value": "a" * 4097}, {"value": "\x00"}, {"value": "\ud800"}, {"reason": "\ud800"},
+    {"value": ""}, {"value": "a" * 16385}, {"value": "\x00"}, {"value": "\ud800"}, {"reason": "\ud800"},
 ])
 def test_malformed_body_fixed_error_no_backend(env, payload):
     status, raw = cli._post_create(env.sock, body(**payload))
@@ -197,7 +206,7 @@ def test_duplicate_fields_and_ambiguous_framing_rejected(env, monkeypatch):
     for headers, payload in [
         ("Content-Length: 2\r\nContent-Length: 2\r\n", b"{}"),
         ("Transfer-Encoding: chunked\r\n", b"0\r\n\r\n"),
-        ("Content-Length: 32769\r\n", b""),
+        (f"Content-Length: {sc.MAX_BODY_BYTES + 1}\r\n", b""),
     ]:
         status, response, _ = raw_exchange(env.sock, post(headers, sc.ROUTE), payload)
         assert (status, response) == (400, {"error": "invalid request"})
@@ -261,7 +270,7 @@ def test_separate_credential_no_read_token_fallback(env, monkeypatch, capsys):
     assert not env.inner.commands
 
 
-@pytest.mark.parametrize("failure,expected", [("list", "nothing was written"), ("create", "outcome unknown"), ("get", "nothing was written")])
+@pytest.mark.parametrize("failure,expected", [("list", "nothing was written"), ("create", "outcome unknown")])
 def test_sdk_failure_is_fixed_and_private(env, failure, expected, capsys, caplog):
     env.inner.fail = {failure}
     assert cli.main(argv(env.sock)) == 2
@@ -272,7 +281,7 @@ def test_sdk_failure_is_fixed_and_private(env, failure, expected, capsys, caplog
 
 
 def test_readback_failure_is_ambiguous_and_never_retried_or_rolled_back(env, capsys):
-    env.inner.get_override = secret_model("44444444-4444-4444-8444-444444444444", key=KEY, value="wrong")
+    env.inner.create_override = secret_model("44444444-4444-4444-8444-444444444444", key="HERMES_OTHER")
     assert cli.main(argv(env.sock)) == 2
     assert "outcome unknown" in capsys.readouterr().err
     assert len(create_commands(env.inner)) == 1
@@ -391,10 +400,16 @@ def test_opt_in_packaging_keeps_main_credential_boundary():
     assert service["LogsDirectoryMode"] == "0750" and service["UMask"] == "0077"
     assert service["LoadCredentialEncrypted"] == "bws-create-access-token:/etc/keyholder-secret-writer/bws-create-access-token.cred"
     assert "--secret-writer-only" in service["ExecStart"]
+    # Every start re-checks the writer policy against the main policy, as root, failing closed.
+    assert service["ExecStartPre"] == (
+        "+/usr/local/bin/keyholderd --secret-writer-only --check-config"
+        " --config /etc/keyholder-secret-writer/policy.yaml --main-config /etc/keyholder/policy.yaml"
+    )
+    assert "--config /etc/keyholder-secret-writer/policy.yaml" in service["ExecStart"]
     assert "bws-create" not in (root / "packaging/keyholder.service").read_text()
-    assert "secret-writer" not in (root / "packaging/install.sh").read_text()
     cfg = load_policy(str(root / "packaging/secret-writer.policy.example.yaml"))
-    grant = sc.find_grant(cfg, "example-agent", "default", "hermes-generated")
+    sc.validate_writer_policy(cfg, load_policy(str(root / "packaging/policy.example.yaml")))
+    grant = sc.find_grant(cfg, "hermes", "default", "hermes-generated")
     assert grant.project_id == PROJECT and grant.key_prefix == "HERMES_"
 
 

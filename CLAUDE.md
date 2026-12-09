@@ -14,8 +14,8 @@ Skim any other files you add under `docs/` before starting work — they are the
 
 ## Codebase orientation
 
-- `src/keyholderd/server.py` — the Unix-socket HTTP daemon. Routes: `GET /v1/grants`, `POST /v1/issue`, `POST /v1/revoke` (plus the fixed Grafana operations). `POST /v1/run` returns 410: **the daemon must never execute caller-supplied commands.**
-- `src/keyholderd/cli.py` — the `keyholder` CLI client (`grants`, `issue`, `run`, `revoke`, `doctor`). Speaks the same HTTP over the Unix socket; `run` issues via `/v1/issue` and `exec`s the command locally as the caller.
+- `src/keyholderd/server.py` — the Unix-socket HTTP daemon. Routes: `GET /v1/grants`, `GET /v1/secrets` (names only), `POST /v1/issue`, `POST /v1/revoke` (plus the fixed Grafana operations). `POST /v1/run` returns 410: **the daemon must never execute caller-supplied commands.** With `--secret-writer-only` it serves only `POST /v1/create-secret` (see `secret_create.py`, `docs/create-secret.md`).
+- `src/keyholderd/cli.py` — the `keyholder` CLI client (`grants`, `issue`, `run`, `revoke`, `doctor`, `secrets list`, and writer-socket `secrets put` / `create-secret`). Speaks the same HTTP over the Unix socket; `run` issues via `/v1/issue` and `exec`s the command locally as the caller.
 - `src/keyholderd/policy.py` — YAML policy loader, caller/grant lookup, TTL validation.
 - `src/keyholderd/leases.py` — SQLite-backed lease store.
 - `src/keyholderd/audit.py` — JSONL audit writer. **Hard-blocks any field name matching a secret-like pattern** (`access_token`, `private_key`, `*_secret`, `*_token`, …). If you add a new audit event, do not include secret values, hashes of raw secrets, or anything that would trip this check.
@@ -33,7 +33,7 @@ uv pip install -e '.[test]'   # once
 uv run pytest -q              # run tests
 ```
 
-The suite must stay green before commits. If you add functionality, add tests for it in the same commit.
+The suite must stay green (`uv run --extra test pytest -q`) before commits. If you add functionality, add tests for it in the same commit.
 
 ## Deployment notes for this host
 
