@@ -53,6 +53,18 @@ host, path, key, or project; never try to pass one, and never read the source
 file or Bitwarden directly. Authorization is a separate `operations` policy
 entry, not a grant, so `issue` and `run` cannot reach it.
 
+## Secret names and deposits
+
+`keyholder secrets list [--project ALIAS]` shows key names and IDs only, for
+projects the policy lists under your caller's `list_secrets`. Use it to check
+whether a key exists; it never returns values.
+
+`keyholder secrets put KEY --project ALIAS` stores a value for another service
+and never reads one back. Pipe the value on stdin (or type it at the hidden
+prompt); never put it on the command line, in a URL, or in the transcript. Only
+keys matching your caller's `write_secrets` rules are accepted, and
+`create_only` rules refuse to overwrite an existing key (409).
+
 ## Google Workspace CLI
 
 For Google Workspace CLI, use a purpose-named grant such as `google-calendar-read`:
@@ -100,4 +112,3 @@ Endpoint references:
 - https://vercel.com/docs/rest-api/projects/add-a-domain-to-a-project
 - https://vercel.com/docs/rest-api/projects/retrieve-project-domains-by-project-by-id-or-name
 - https://vercel.com/docs/rest-api/deployments/list-deployments
->>>>>>> origin/main

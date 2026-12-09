@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `GET /v1/secrets` / `keyholder secrets list [--project ALIAS] [--json]`: key
+  names and IDs (never values) for project aliases a caller is allowed via the
+  new per-caller `list_secrets` policy list. Projects are declared once in a
+  top-level `projects:` alias map. Audited as `secrets_listed`.
+- `POST /v1/secrets` / `keyholder secrets put KEY --project ALIAS`: write-only
+  deposit for other local services, value read from stdin or a hidden prompt.
+  Authorized by per-caller `write_secrets` rules (project, key glob or `^regex$`,
+  `create_only` default or `create_or_update`). Uses a separate, optional
+  write-capable Bitwarden token (`bws-write-token.cred`, installed with
+  `install.sh --bws-write-token-file`) through the Bitwarden SDK, since `bws`
+  only accepts values in argv. Audited as `secret_write_attempt`,
+  `secret_written`, `secret_write_failed`, `secret_write_denied`.
+
 - Fixed-purpose Grafana credential import: `POST /v1/grafana-projects` and
   `POST /v1/grafana-import` (CLI `keyholder grafana-projects` / `grafana-import`).
   Copies one existing source password into Bitwarden Secrets Manager through the

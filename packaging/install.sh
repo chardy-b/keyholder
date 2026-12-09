@@ -3,7 +3,8 @@
 # upgrade path: reinstalls the package, restarts the service, never clobbers
 # an existing policy or BWS credential.
 #
-# Usage: sudo packaging/install.sh [--client-user USER] [--bws-token-file PATH] [--no-start]
+# Usage: sudo packaging/install.sh [--client-user USER] [--bws-token-file PATH]
+#                                  [--bws-write-token-file PATH] [--no-start]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,13 +15,14 @@ BITWARDEN_SDK_REQ="bitwarden-sdk==2.1.0"
 
 CLIENT_USER=""
 BWS_TOKEN_FILE=""
+BWS_WRITE_TOKEN_FILE=""
 NO_START=0
 
 log() { printf '[install] %s\n' "$*"; }
 die() { printf '[install] ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
-  echo "Usage: sudo $0 [--client-user USER] [--bws-token-file PATH] [--no-start]"
+  echo "Usage: sudo $0 [--client-user USER] [--bws-token-file PATH] [--bws-write-token-file PATH] [--no-start]"
 }
 
 while [ $# -gt 0 ]; do
@@ -29,6 +31,8 @@ while [ $# -gt 0 ]; do
       CLIENT_USER="${2:-}"; [ -n "$CLIENT_USER" ] || die "--client-user requires a value"; shift 2 ;;
     --bws-token-file)
       BWS_TOKEN_FILE="${2:-}"; [ -n "$BWS_TOKEN_FILE" ] || die "--bws-token-file requires a value"; shift 2 ;;
+    --bws-write-token-file)
+      BWS_WRITE_TOKEN_FILE="${2:-}"; [ -n "$BWS_WRITE_TOKEN_FILE" ] || die "--bws-write-token-file requires a value"; shift 2 ;;
     --no-start)
       NO_START=1; shift ;;
     -h|--help)
@@ -103,6 +107,33 @@ install_bws_credential() {
   chmod 0640 "$cred"
   log "BWS credential encrypted to $cred"
   log "NOTE: this file is sealed to this host's key/TPM and cannot be copied between machines — every host must run this step itself."
+}
+
+# --- 4b. Optional BWS write credential --------------------------------------
+# Separate write-capable machine account for POST /v1/secrets. Never prompted
+# for: only encrypted when --bws-write-token-file is given. The unit drop-in is
+# installed only when the .cred exists, so hosts without it start unchanged.
+install_bws_write_credential() {
+  local cred=/etc/keyholder/bws-write-token.cred
+  local dropin_dir=/etc/systemd/system/keyholder.service.d
+  if [ -e "$cred" ]; then
+    log "BWS write credential already present at $cred, leaving alone"
+  elif [ -n "$BWS_WRITE_TOKEN_FILE" ]; then
+    [ -r "$BWS_WRITE_TOKEN_FILE" ] || die "--bws-write-token-file $BWS_WRITE_TOKEN_FILE is not readable"
+    systemd-creds encrypt --name=bws-write-token "$BWS_WRITE_TOKEN_FILE" "$cred"
+    chown root:keyholder "$cred"
+    chmod 0640 "$cred"
+    log "BWS write credential encrypted to $cred"
+  else
+    log "no BWS write credential; secret writes (POST /v1/secrets) stay disabled"
+    return
+  fi
+  install -d -m 0755 "$dropin_dir"
+  printf '%s\n' "[Service]" \
+    "LoadCredentialEncrypted=bws-write-token:$cred" \
+    "Environment=BWS_WRITE_ACCESS_TOKEN_FILE=%d/bws-write-token" > "$dropin_dir/bws-write-token.conf"
+  chmod 0644 "$dropin_dir/bws-write-token.conf"
+  log "write-token drop-in installed at $dropin_dir/bws-write-token.conf"
 }
 
 # --- 5. Venv install ---------------------------------------------------
@@ -183,6 +214,7 @@ main() {
   install_sysusers
   install_config_dir
   install_bws_credential
+  install_bws_write_credential
   install_venv
   install_unit_and_policy
   start_service

@@ -73,7 +73,9 @@ keyholder doctor
 
 Before `keyholder grants` returns anything, edit `/etc/keyholder/policy.yaml` (the installer drops in `packaging/policy.example.yaml` as a starting point) and `sudo systemctl restart keyholder.service`.
 
-Full usage: `sudo packaging/install.sh [--client-user USER] [--bws-token-file PATH] [--no-start]`.
+Full usage: `sudo packaging/install.sh [--client-user USER] [--bws-token-file PATH] [--bws-write-token-file PATH] [--no-start]`.
+
+`--bws-write-token-file PATH` is optional: it encrypts a **second**, write-capable machine-account token to `/etc/keyholder/bws-write-token.cred` and adds a `keyholder.service.d/bws-write-token.conf` drop-in that loads it. Without it, `keyholder secrets put` returns a 503 and everything else works unchanged. Give that machine account write access to the intake project only.
 
 <details>
 <summary>Manual install (what the script does)</summary>
@@ -291,6 +293,37 @@ keyholder issue openrouter-chat-proxy --ttl 300 --reason "OpenRouter chat reques
 keyholder doctor
 ```
 
+### Secret names and write-only deposits
+
+```bash
+# Key names and IDs (never values) in the projects your policy lists for you
+keyholder secrets list [--project intake] [--json]
+
+# Deposit a value for another local service. The value is read from stdin
+# (one trailing newline stripped) or a hidden prompt on a TTY — never argv.
+printf %s "$VALUE" | keyholder secrets put CLAUDE_API_KEY --project intake
+# {"action": "created", "id": "…", "key": "CLAUDE_API_KEY", "project": "intake"}
+```
+
+Routes: `GET /v1/secrets[?project=ALIAS]` and `POST /v1/secrets` (`{"project","key","value"}`). Policy:
+
+```yaml
+projects:                       # alias -> Bitwarden project UUID
+  intake: "00000000-0000-0000-0000-000000000000"
+callers:
+  hermes:
+    uid_name: hermes
+    list_secrets: [intake]      # default deny
+  depositor:
+    uid_name: depositor
+    write_secrets:              # default deny; first matching rule wins
+      - project: intake
+        key: "CLAUDE_*"         # glob, or anchored regex starting with ^
+        mode: create_only       # default; existing key -> 409. Or create_or_update
+```
+
+Keys must match `^[A-Z][A-Z0-9_]{0,127}$` and the rule; values must be non-empty UTF-8 of at most 16 KiB, and request bodies over 64 KiB are rejected from `Content-Length` before reading. The response is only `{id, key, project, action}`; no route returns a secret value.
+
 **Every request requires a `--reason`.** Reasons are recorded in the audit log so you can trace why any given credential was minted.
 
 `keyholder doctor` prints one line per check (`ok` / `warn` / `fail` plus a hint on failure) and exits non-zero if anything failed. It does not require `sudo` — checks that need root (decrypting the `.cred` file) degrade to a `warn` instead of failing. It does not write audit events; the `grants` call it makes at the end is audited as usual.
@@ -301,7 +334,8 @@ keyholder doctor
 - **Authorization is Unix-native.** No shared secrets, API keys, or JWTs between caller and daemon. Just `SO_PEERCRED` plus filesystem permissions on the socket.
 - **Least privilege at every layer.** Grants are per-caller, per-profile, with a hard `max_ttl_seconds` cap and per-provider scope constraints (GitHub App permissions, AWS role ARNs, allowed proxy routes).
 - **Short-lived by default.** Tokens are minted with an expiry; leases are recorded so any credential can be revoked immediately without rotating the upstream key.
-- **Audit-first.** Every `grants`, `issue`, `run`, and `revoke` request writes a JSONL record to `/var/log/keyholder/audit.jsonl`. Fields matching secret-like names (`access_token`, `private_key`, `upstream_api_key`, `*_secret`, `*_token`) are rejected at write time, so a code bug can't leak a value into the log.
+- **Names, not values; deposits are write-only.** `secrets list` strips `bws secret list` output to id/key inside `BwsResolver`, so values are never returned, logged, cached, or put in errors. `secrets put` writes with a separate write-only machine-account token (its own systemd credential; it never falls back to the read token) through the official Bitwarden SDK in memory, because `bws secret create/edit` accept the value only as a command-line argument, which other local users can read from `/proc/<pid>/cmdline`. The value never enters argv, environment, temp files, logs, audit, or error text.
+- **Audit-first.** Every `grants`, `issue`, `run`, `revoke`, `secrets list` (`secrets_listed`), and `secrets put` (`secret_write_attempt`, then `secret_written`/`secret_write_failed`, or `secret_write_denied`) request writes a JSONL record to `/var/log/keyholder/audit.jsonl`. Fields matching secret-like names (`access_token`, `private_key`, `upstream_api_key`, `*_secret`, `*_token`) are rejected at write time, so a code bug can't leak a value into the log.
 - **Secretless static-key forwarding.** When explicitly enabled, the proxy binds only to an explicit loopback IP, accepts opaque expiring capabilities, checks exact methods and routes, rejects ambiguous HTTP framing and duplicate headers, strips caller authorization and both static and `Connection`-nominated hop-by-hop headers, disables redirects, and writes an audit attempt before dispatch plus exactly one completion/failure event without recording either credential. HTTPS upstreams are required unless insecure HTTP is explicitly enabled with the literal boolean `true` for controlled local testing. Request/response sizes, concurrent workers, total downstream request duration, and total upstream duration are bounded. The credential-bearing upstream operation runs in a short-lived worker process so an absolute deadline can terminate a trickling connection.
 - **Systemd hardening.** `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `MemoryDenyWriteExecute`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, `LockPersonality`.
 

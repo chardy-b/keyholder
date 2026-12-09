@@ -9,6 +9,12 @@ bitwarden:
 # A key: reference matches exactly within the configured Bitwarden project.
 # Use placeholders only; never commit a real ID or secret.
 
+# Optional: aliases for Bitwarden projects used by `keyholder secrets list|put`.
+# bitwarden.write_access_token_file overrides $BWS_WRITE_ACCESS_TOKEN_FILE (set
+# by the systemd drop-in); writes never fall back to the read-only token.
+# projects:
+#   intake: "00000000-0000-0000-0000-000000000000"
+
 paths:
   leases_db: /var/lib/keyholder/leases.db
   audit_log: /var/log/keyholder/audit.jsonl
@@ -26,6 +32,8 @@ proxy:
 callers:
   hermes:
     uid_name: hermes
+    # Key names and IDs only (never values) for these project aliases; default deny.
+    # list_secrets: [intake]
     profiles:
       default:
         grants:
@@ -87,3 +95,14 @@ callers:
               client_id: "google-workspace-cli-client-id"
               client_secret: "google-workspace-cli-client-secret"
               refresh_token: "google-calendar-read-refresh-token"
+  # A local service that may deposit (never read back) secrets into the intake
+  # project. key is a glob, or an anchored regex when it starts with ^.
+  # mode: create_only (default; existing key -> 409) or create_or_update.
+  # secret-depositor:
+  #   uid_name: secret-depositor
+  #   write_secrets:
+  #     - project: intake
+  #       key: "CLAUDE_*"
+  #     - project: intake
+  #       key: "^OPENAI_[A-Z0-9_]+$"
+  #       mode: create_or_update

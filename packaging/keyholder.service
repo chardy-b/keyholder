@@ -25,6 +25,12 @@ MemoryDenyWriteExecute=true
 
 LoadCredentialEncrypted=bws-access-token:/etc/keyholder/bws-access-token.cred
 Environment=BWS_ACCESS_TOKEN_FILE=%d/bws-access-token
+# Optional write-only deposit token (POST /v1/secrets). A separate machine
+# account scoped to the intake project; the read token above stays read-only.
+# install.sh --bws-write-token-file enables this via a drop-in instead of
+# editing this unit, because a missing .cred would stop the service starting.
+#LoadCredentialEncrypted=bws-write-token:/etc/keyholder/bws-write-token.cred
+#Environment=BWS_WRITE_ACCESS_TOKEN_FILE=%d/bws-write-token
 Environment=PYTHONUNBUFFERED=1
 
 [Install]

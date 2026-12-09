@@ -14,8 +14,8 @@ Skim any other files you add under `docs/` before starting work — they are the
 
 ## Codebase orientation
 
-- `src/keyholderd/server.py` — the Unix-socket HTTP daemon. Routes: `GET /v1/grants`, `POST /v1/issue`, `POST /v1/run`, `POST /v1/revoke`.
-- `src/keyholderd/cli.py` — the `keyholder` CLI client (`grants`, `issue`, `run`, `revoke`, `doctor`). Speaks the same HTTP over the Unix socket.
+- `src/keyholderd/server.py` — the Unix-socket HTTP daemon. Routes: `GET /v1/grants`, `POST /v1/issue`, `POST /v1/run`, `POST /v1/revoke`, `GET /v1/secrets` (names only), `POST /v1/secrets` (write-only deposit).
+- `src/keyholderd/cli.py` — the `keyholder` CLI client (`grants`, `issue`, `run`, `revoke`, `secrets list|put`, `doctor`). Speaks the same HTTP over the Unix socket.
 - `src/keyholderd/policy.py` — YAML policy loader, caller/grant lookup, TTL validation.
 - `src/keyholderd/leases.py` — SQLite-backed lease store.
 - `src/keyholderd/audit.py` — JSONL audit writer. **Hard-blocks any field name matching a secret-like pattern** (`access_token`, `private_key`, `*_secret`, `*_token`, …). If you add a new audit event, do not include secret values, hashes of raw secrets, or anything that would trip this check.
