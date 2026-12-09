@@ -27,6 +27,15 @@ class BitwardenImportError(BitwardenError):
 
 
 @dataclass(frozen=True)
+class SecretName:
+    id: str
+    key: str
+
+
+MAX_LISTED_NAMES = 1000
+
+
+@dataclass(frozen=True)
 class ImportedSecret:
     id: str
     key: str
@@ -126,6 +135,37 @@ class BwsResolver:
             raise BitwardenError("empty token")
         return token
 
+    def list_secret_names(self, project_ids: list[str]) -> dict[str, list[SecretName]]:
+        """Return only id/key of the secrets in each project, via SDK identifiers.
+
+        ``secrets().list`` returns identifiers (id, key, project ids), never
+        values, unlike ``bws secret list``. Errors carry fixed codes only.
+        """
+        client: Any = None
+        try:
+            client = (self.sdk_login or _default_sdk_login)(self._read_access_token())
+        except Exception:
+            client = None
+        if client is None:
+            raise BitwardenImportError("auth_failed")
+        result: dict[str, list[SecretName]] = {}
+        listed_orgs: dict[str, Any] = {}
+        for project_id in project_ids:
+            project = self._sdk_call("project_unavailable", client.projects().get, project_id)
+            if str(project.id) != project_id:
+                raise BitwardenImportError("project_mismatch")
+            org = str(project.organization_id)
+            if org not in listed_orgs:
+                listed_orgs[org] = self._sdk_call("lookup_failed", client.secrets().list, org)
+            names: list[SecretName] = []
+            for item in listed_orgs[org].data:
+                if project.id in (item.project_ids or []):
+                    names.append(SecretName(str(item.id), "".join(c for c in str(item.key) if c.isprintable())[:256]))
+            if len(names) > MAX_LISTED_NAMES:
+                raise BitwardenImportError("too_many")
+            result[project_id] = sorted(names, key=lambda n: (n.key, n.id))
+        return result
+
     @staticmethod
     def _sdk_call(code: str, fn: Callable[..., Any], *args: Any) -> Any:
         # Failure is raised outside the except block so the SDK's error text
@@ -153,11 +193,13 @@ class BwsResolver:
         if not hmac.compare_digest(secret.value.encode("utf-8"), value.encode("utf-8")):
             raise BitwardenImportError(value_code)
 
-    def import_secret(self, *, project_id: str, key: str, value: str, note: str, organization_id: str | None = None) -> ImportedSecret:
+    def import_secret(self, *, project_id: str, key: str, value: str, note: str, organization_id: str | None = None, create_only: bool = False) -> ImportedSecret:
         """Create ``key`` in ``project_id`` unless an identical record already exists.
 
         Never updates or deletes. Create and readback run through the Bitwarden
         SDK in memory; the value is never placed in argv, env, logs, or errors.
+        With ``create_only`` any existing record for the key is ``already_exists``
+        and its value is never fetched, so the caller learns nothing about it.
         """
         client: Any = None
         try:
@@ -172,6 +214,10 @@ class BwsResolver:
         org = str(project.organization_id)
         listed = self._sdk_call("lookup_failed", client.secrets().list, org)
         matches = [item for item in listed.data if item.key == key and project.id in item.project_ids]
+        if create_only and matches:
+            raise BitwardenImportError("already_exists")
+        if create_only:
+            return self._create_confirm_metadata(client, project, org, key, value, note)
         if len(matches) > 1:
             raise BitwardenImportError("duplicate_records")
         if matches:
@@ -184,6 +230,15 @@ class BwsResolver:
         readback = self._sdk_call("write_ambiguous", client.secrets().get, created_id)
         self._check_secret(readback, secret_id=created_id, key=key, project_id=project_id, organization_id=org, value=value, identity_code="write_ambiguous", value_code="write_ambiguous")
         return ImportedSecret(created_id, key, project_id, created=True)
+
+    def _create_confirm_metadata(self, client: Any, project: Any, org: str, key: str, value: str, note: str) -> ImportedSecret:
+        # Readback confirms id/key/project from value-free identifiers only.
+        created = self._sdk_call("write_ambiguous", client.secrets().create, project.organization_id, key, value, note, [project.id])
+        created_id = str(created.id)
+        listed = self._sdk_call("write_ambiguous", client.secrets().list, org)
+        if not any(str(item.id) == created_id and item.key == key and project.id in (item.project_ids or []) for item in listed.data):
+            raise BitwardenImportError("write_ambiguous")
+        return ImportedSecret(created_id, key, str(project.id), created=True)
 
     def _get_secret(self, secret_ref: str) -> str:
         now = time.monotonic()

@@ -3,7 +3,12 @@
 # upgrade path: reinstalls the package, restarts the service, never clobbers
 # an existing policy or BWS credential.
 #
-# Usage: sudo packaging/install.sh [--client-user USER] [--bws-token-file PATH] [--no-start]
+# Usage: sudo packaging/install.sh [--client-user USER] [--bws-token-file PATH]
+#                                  [--secret-writer-token-file PATH|-] [--no-start]
+#
+# The isolated secret writer (keyholder-secret-writer.service) is opt-in: it is
+# installed only when its encrypted credential exists or
+# --secret-writer-token-file is given. keyholder.service never loads a write token.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,13 +19,21 @@ BITWARDEN_SDK_REQ="bitwarden-sdk==2.1.0"
 
 CLIENT_USER=""
 BWS_TOKEN_FILE=""
+SECRET_WRITER_TOKEN_FILE=""
 NO_START=0
+
+WRITER_DIR=/etc/keyholder-secret-writer
+WRITER_CRED="$WRITER_DIR/bws-create-access-token.cred"
+WRITER_POLICY="$WRITER_DIR/policy.yaml"
+WRITER_UNIT=/etc/systemd/system/keyholder-secret-writer.service
+WRITER_ENABLED=0
+WRITER_FRESH_POLICY=0
 
 log() { printf '[install] %s\n' "$*"; }
 die() { printf '[install] ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
-  echo "Usage: sudo $0 [--client-user USER] [--bws-token-file PATH] [--no-start]"
+  echo "Usage: sudo $0 [--client-user USER] [--bws-token-file PATH] [--secret-writer-token-file PATH|-] [--no-start]"
 }
 
 while [ $# -gt 0 ]; do
@@ -29,6 +42,8 @@ while [ $# -gt 0 ]; do
       CLIENT_USER="${2:-}"; [ -n "$CLIENT_USER" ] || die "--client-user requires a value"; shift 2 ;;
     --bws-token-file)
       BWS_TOKEN_FILE="${2:-}"; [ -n "$BWS_TOKEN_FILE" ] || die "--bws-token-file requires a value"; shift 2 ;;
+    --secret-writer-token-file)
+      SECRET_WRITER_TOKEN_FILE="${2:-}"; [ -n "$SECRET_WRITER_TOKEN_FILE" ] || die "--secret-writer-token-file requires a value"; shift 2 ;;
     --no-start)
       NO_START=1; shift ;;
     -h|--help)
@@ -52,6 +67,10 @@ preflight() {
     || die "python3 >= 3.11 required, found $(python3 --version 2>&1)"
 
   command -v bws >/dev/null 2>&1 || die "bws (Bitwarden Secrets Manager CLI) not found on PATH"
+
+  if [ "$SECRET_WRITER_TOKEN_FILE" = "-" ] && [ ! -e /etc/keyholder/bws-access-token.cred ] && [ -z "$BWS_TOKEN_FILE" ]; then
+    die "both tokens would be read from stdin; pass the read token with --bws-token-file"
+  fi
 
   log "preflight ok: systemd $sysd_ver, $(python3 --version 2>&1), bws found, repo root $REPO_ROOT"
 }
@@ -155,6 +174,85 @@ install_unit_and_policy() {
   log "systemd units reloaded"
 }
 
+# --- 6b. Optional isolated secret writer -----------------------------------
+# Write credentials never go into keyholder.service: writes live only in the
+# isolated writer. Remove any drop-in an earlier design installed there.
+remove_main_write_dropins() {
+  local dropin=/etc/systemd/system/keyholder.service.d/bws-write-token.conf
+  if [ -e "$dropin" ]; then
+    rm -f "$dropin"
+    systemctl daemon-reload
+    log "removed stale write-token drop-in $dropin from keyholder.service"
+  fi
+  if [ -e /etc/keyholder/bws-write-token.cred ]; then
+    log "WARNING: /etc/keyholder/bws-write-token.cred is unused; revoke that machine-account token, then delete the file"
+  fi
+}
+
+install_secret_writer() {
+  if [ -z "$SECRET_WRITER_TOKEN_FILE" ] && [ ! -e "$WRITER_CRED" ]; then
+    if [ -e "$WRITER_UNIT" ]; then
+      systemctl disable --now keyholder-secret-writer.service >/dev/null 2>&1 || true
+      rm -f "$WRITER_UNIT"
+      systemctl daemon-reload
+      log "no writer credential: removed stale keyholder-secret-writer.service"
+    else
+      log "no writer credential; isolated secret writer not installed"
+    fi
+    return
+  fi
+
+  install -m 0644 "$REPO_ROOT/packaging/keyholder-secret-writer.sysusers.conf" /etc/sysusers.d/keyholder-secret-writer.conf
+  systemd-sysusers /etc/sysusers.d/keyholder-secret-writer.conf
+  install -d -o root -g keyholder-secret-writer -m 0750 "$WRITER_DIR"
+
+  if [ -e "$WRITER_CRED" ]; then
+    log "writer credential already present at $WRITER_CRED, leaving alone"
+  else
+    if [ "$SECRET_WRITER_TOKEN_FILE" = "-" ]; then
+      systemd-creds encrypt --name=bws-create-access-token - "$WRITER_CRED"
+    else
+      [ -r "$SECRET_WRITER_TOKEN_FILE" ] || die "--secret-writer-token-file $SECRET_WRITER_TOKEN_FILE is not readable"
+      systemd-creds encrypt --name=bws-create-access-token "$SECRET_WRITER_TOKEN_FILE" "$WRITER_CRED"
+    fi
+    log "writer credential encrypted to $WRITER_CRED"
+  fi
+  chown root:root "$WRITER_CRED"
+  chmod 0600 "$WRITER_CRED"
+
+  if [ -e "$WRITER_POLICY" ]; then
+    log "writer policy already present at $WRITER_POLICY, leaving alone"
+  else
+    install -m 0640 -o root -g keyholder-secret-writer "$REPO_ROOT/packaging/secret-writer.policy.example.yaml" "$WRITER_POLICY"
+    WRITER_FRESH_POLICY=1
+    log "installed example writer policy to $WRITER_POLICY (edit before use)"
+  fi
+
+  install -m 0644 "$REPO_ROOT/packaging/keyholder-secret-writer.service" "$WRITER_UNIT"
+  systemctl daemon-reload
+  # A rejected writer policy must not block the main service install/restart.
+  if ! /usr/local/bin/keyholderd --secret-writer-only --check-config --config "$WRITER_POLICY" --main-config /etc/keyholder/policy.yaml; then
+    systemctl disable --now keyholder-secret-writer.service >/dev/null 2>&1 || true
+    log "WARNING: writer policy rejected (see above); keyholder-secret-writer.service stopped and disabled"
+    return
+  fi
+  WRITER_ENABLED=1
+  log "keyholder-secret-writer.service installed"
+}
+
+start_secret_writer() {
+  [ "$WRITER_ENABLED" -eq 1 ] || return 0
+  if [ "$NO_START" -eq 1 ]; then
+    log "--no-start given, not starting keyholder-secret-writer.service"
+  elif [ "$WRITER_FRESH_POLICY" -eq 1 ]; then
+    log "REMINDER: $WRITER_POLICY is the stock example. Edit it, then 'systemctl enable --now keyholder-secret-writer.service'."
+  else
+    systemctl enable keyholder-secret-writer.service >/dev/null
+    systemctl restart keyholder-secret-writer.service
+    log "keyholder-secret-writer.service (re)started"
+  fi
+}
+
 # --- 7. Start ---------------------------------------------------------
 start_service() {
   if [ "$NO_START" -eq 1 ]; then
@@ -185,7 +283,11 @@ main() {
   install_bws_credential
   install_venv
   install_unit_and_policy
+  remove_main_write_dropins
   start_service
+  # Writer steps run after the main restart so a writer failure cannot block it.
+  install_secret_writer
+  start_secret_writer
   log "done"
 }
 

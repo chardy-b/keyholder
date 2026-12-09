@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `GET /v1/secrets[?project=ALIAS]` / `keyholder secrets list [--project ALIAS] [--json]`
+  in the main daemon: key names and IDs only for project aliases in a top-level
+  `projects:` map that the caller lists under `list_secrets` (default deny).
+  Uses the Bitwarden SDK's value-free secret identifiers in a killable forked
+  worker with a 30 s deadline; audited as `secrets_listed` with policy-known
+  aliases only (never raw `?project=` text).
+- Isolated, opt-in, create-only secret writer (`keyholder-secret-writer.service`,
+  own user/policy/socket/credential, `keyholderd --secret-writer-only`):
+  `keyholder create-secret ... -- GENERATOR` (value from a local generator) and
+  `keyholder secrets put KEY --grant NAME --reason TEXT` (value from stdin or a
+  hidden prompt, never argv). Values: non-empty UTF-8, no NUL, at most 16 KiB.
+  Existing keys are refused (409) without fetching their value; readback
+  confirms id/key/project from value-free identifiers. Audit events carry no
+  key, value, value hash, or reason.
+- Writer policy guard: required `protected_projects`; writes into the main read
+  project (`bitwarden.project_id`) or any protected project are refused at
+  policy load, by `keyholderd --secret-writer-only --check-config
+  --main-config /etc/keyholder/policy.yaml`, and per request.
+- `install.sh --secret-writer-token-file PATH|-` installs the writer only when
+  its credential exists; removes a stale writer unit when it does not, and
+  always removes any `keyholder.service.d/bws-write-token.conf` drop-in.
+
 - Fixed-purpose Grafana credential import: `POST /v1/grafana-projects` and
   `POST /v1/grafana-import` (CLI `keyholder grafana-projects` / `grafana-import`).
   Copies one existing source password into Bitwarden Secrets Manager through the
