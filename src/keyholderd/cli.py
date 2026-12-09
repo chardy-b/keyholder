@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import grp
 import http.client
 import json
@@ -14,6 +15,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlencode
 
 from .policy import load_policy
 
@@ -35,7 +37,7 @@ class UnixHTTPConnection(http.client.HTTPConnection):
 
 def request(socket_path: str, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
     conn = UnixHTTPConnection(socket_path)
-    body = None if payload is None else json.dumps(payload)
+    body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
     conn.request(method, path, body=body, headers={"Content-Type":"application/json"})
     resp = conn.getresponse()
     text = resp.read().decode()
@@ -56,7 +58,40 @@ def build_parser() -> argparse.ArgumentParser:
     gi = sub.add_parser("grafana-import"); gi.add_argument("--profile", default="default")
     rv = sub.add_parser("revoke"); rv.add_argument("lease_id"); rv.add_argument("--reason", default="manual revoke")
     sub.add_parser("doctor")
+    sec = sub.add_parser("secrets").add_subparsers(dest="secrets_cmd", required=True)
+    sl = sec.add_parser("list"); sl.add_argument("--project", default=None); sl.add_argument("--json", action="store_true")
+    sp = sec.add_parser("put", description="Deposit a secret value read from stdin (or a hidden prompt). The value is never accepted as an argument.")
+    sp.add_argument("key"); sp.add_argument("--project", required=True)
     return p
+
+
+MAX_SECRET_VALUE_BYTES = 16 * 1024
+
+
+def read_secret_value(stdin: Any = None) -> str:
+    """Value from a hidden prompt on a TTY, else stdin (one trailing newline stripped)."""
+    stdin = stdin or sys.stdin
+    if stdin.isatty():
+        value = getpass.getpass("Secret value (input hidden): ")
+    else:
+        data = stdin.buffer.read(MAX_SECRET_VALUE_BYTES + 3)
+        if data.endswith(b"\r\n"):
+            data = data[:-2]
+        elif data.endswith(b"\n"):
+            data = data[:-1]
+        if len(data) > MAX_SECRET_VALUE_BYTES:
+            raise RuntimeError("value exceeds 16 KiB")
+        decoded: str | None
+        try:
+            decoded = data.decode("utf-8")
+        except UnicodeDecodeError:
+            decoded = None
+        if decoded is None:
+            raise RuntimeError("value is not valid UTF-8")
+        value = decoded
+    if not value:
+        raise RuntimeError("value is empty")
+    return value
 
 
 @dataclass
@@ -261,6 +296,23 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(request(args.socket, "POST", "/v1/revoke", {"lease_id":args.lease_id, "reason":args.reason})))
         elif args.cmd == "doctor":
             return run_doctor(args.socket)
+        elif args.cmd == "secrets":
+            if extra:
+                # Never echo extras: a stray argument may be a value typed on the command line.
+                raise RuntimeError("unexpected extra arguments; secret values are read from stdin only")
+            if args.secrets_cmd == "list":
+                query = "?" + urlencode({"project": args.project}) if args.project else ""
+                data = request(args.socket, "GET", "/v1/secrets" + query)
+                if args.json:
+                    print(json.dumps(data.get("secrets", []), sort_keys=True))
+                else:
+                    for item in data.get("secrets", []):
+                        print(f"{item['key']:<40} {item['id']}  {item['project']}")
+            else:
+                value = read_secret_value()
+                data = request(args.socket, "POST", "/v1/secrets", {"project": args.project, "key": args.key, "value": value})
+                value = ""
+                print(json.dumps({k: data.get(k) for k in ("id", "key", "project", "action")}, sort_keys=True))
         return 0
     except Exception as exc:
         print(f"keyholder: {exc}", file=sys.stderr)

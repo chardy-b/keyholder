@@ -27,6 +27,42 @@ class BitwardenImportError(BitwardenError):
 
 
 @dataclass(frozen=True)
+class SecretName:
+    id: str
+    key: str
+
+
+@dataclass(frozen=True)
+class WrittenSecret:
+    id: str
+    key: str
+    project_id: str
+    action: str  # "created" | "updated"
+
+
+def _is_uuid(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        return str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def _names_only(entries: Any, project_id: str) -> list[SecretName] | None:
+    if not isinstance(entries, list):
+        return None
+    names: list[SecretName] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not _is_uuid(entry.get("id")) or not isinstance(entry.get("key"), str):
+            continue
+        if entry.get("projectId", project_id) != project_id:
+            continue
+        names.append(SecretName(entry["id"], "".join(c for c in entry["key"] if c.isprintable())[:256]))
+    return sorted(names, key=lambda n: (n.key, n.id))
+
+
+@dataclass(frozen=True)
 class ImportedSecret:
     id: str
     key: str
@@ -50,6 +86,7 @@ def _default_sdk_login(access_token: str) -> Any:
 class BwsResolver:
     project_id: str | None = None
     access_token_file: str | None = None
+    write_access_token_file: str | None = None
     cache_seconds: int = 0
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run
     sdk_login: Callable[[str], Any] | None = None
@@ -115,6 +152,78 @@ class BwsResolver:
             if canonical:
                 projects.append({"id": entry["id"], "name": "".join(c for c in entry["name"] if c.isprintable())[:128]})
         return sorted(projects, key=lambda p: (p["name"], p["id"]))[:200]
+
+    def list_secret_names(self, project_id: str) -> list[SecretName]:
+        """Return only id/key of the secrets in ``project_id``.
+
+        ``bws secret list`` also returns values; they are dropped here, before
+        anything is returned, logged, cached, or put into an exception.
+        """
+        names: list[SecretName] | None = None
+        try:
+            listed = self.runner(["bws", "secret", "list", project_id, "--output", "json"], capture_output=True, text=True, env=self._env(), timeout=30)
+            if listed.returncode == 0:
+                names = _names_only(json.loads(listed.stdout), project_id)
+            del listed
+        except Exception:
+            names = None
+        if names is None:
+            raise BitwardenImportError("list_failed")
+        return names
+
+    def _read_write_token(self) -> str:
+        # Never falls back to the read-only token: writes need the separate machine account.
+        token_file = self.write_access_token_file or os.environ.get("BWS_WRITE_ACCESS_TOKEN_FILE")
+        if not token_file:
+            raise BitwardenError("no write token file")
+        with open(token_file, encoding="utf-8") as fh:
+            token = fh.read().strip()
+        if not token:
+            raise BitwardenError("empty write token")
+        return token
+
+    def write_secret(self, *, project_id: str, key: str, value: str, allow_update: bool, note: str) -> WrittenSecret:
+        """Create (or, if allowed, update) ``key`` in ``project_id`` with the write-only token.
+
+        Runs through the Bitwarden SDK in memory: ``bws secret create/edit`` only
+        accept the value as argv. Never reads values back; errors carry fixed codes.
+        """
+        token: str | None = None
+        try:
+            token = self._read_write_token()
+        except Exception:
+            token = None
+        if token is None:
+            raise BitwardenImportError("write_unconfigured")
+        client: Any = None
+        try:
+            client = (self.sdk_login or _default_sdk_login)(token)
+        except Exception:
+            client = None
+        token = None
+        if client is None:
+            raise BitwardenImportError("auth_failed")
+        project = self._sdk_call("project_unavailable", client.projects().get, project_id)
+        if str(project.id) != project_id:
+            raise BitwardenImportError("project_mismatch")
+        org = str(project.organization_id)
+        listed = self._sdk_call("lookup_failed", client.secrets().list, org)
+        matches = [item for item in listed.data if item.key == key and project.id in (item.project_ids or [])]
+        if len(matches) > 1:
+            raise BitwardenImportError("duplicate_records")
+        if matches and not allow_update:
+            raise BitwardenImportError("exists")
+        if matches:
+            secret_id = str(matches[0].id)
+            written = self._sdk_call("write_failed", client.secrets().update, org, secret_id, key, value, note, [project.id])
+            action = "updated"
+        else:
+            written = self._sdk_call("write_failed", client.secrets().create, project.organization_id, key, value, note, [project.id])
+            secret_id = str(written.id)
+            action = "created"
+        if str(written.id) != secret_id or written.key != key or str(written.project_id) != project_id:
+            raise BitwardenImportError("write_failed")
+        return WrittenSecret(secret_id, key, project_id, action)
 
     def _read_access_token(self) -> str:
         token_file = self.access_token_file or os.environ.get("BWS_ACCESS_TOKEN_FILE")
