@@ -210,6 +210,40 @@ def build_doctor_checks(socket_path: str) -> list[tuple[str, Callable[[], CheckR
     ]
 
 
+def child_env(issued: dict[str, Any], env_var: str, base: dict[str, str]) -> dict[str, str]:
+    """Environment for the `run` child: the caller's own env plus the issued credential.
+
+    Same mapping the daemon used: every provider env field is set, and a
+    single-field credential is also exposed under the caller-chosen name.
+    """
+    cred_env = issued.get("env")
+    if not isinstance(cred_env, dict):
+        cred_env = {}
+    env = dict(base)
+    env.update({str(k): str(v) for k, v in cred_env.items()})
+    if len(cred_env) == 1:
+        env[env_var] = str(next(iter(cred_env.values())))
+    elif not cred_env and issued.get("access_token"):
+        env[env_var] = str(issued["access_token"])
+    return env
+
+
+def run_command(socket_path: str, args: argparse.Namespace, command: list[str]) -> int:
+    if not args.env_var or "=" in args.env_var or "\0" in args.env_var:
+        raise RuntimeError("--env must be an environment variable name")
+    issued = request(socket_path, "POST", "/v1/issue", {"grant":args.grant, "ttl_seconds":args.ttl, "reason":args.reason, "profile":args.profile, "client_run":True})
+    env = child_env(issued, args.env_var, dict(os.environ))
+    sys.stdout.flush(); sys.stderr.flush()
+    # exec replaces this process: the command runs as the caller, inherits its
+    # stdio, signals and exit status, and the credential lives only in its env.
+    try:
+        os.execvpe(command[0], command, env)
+    except OSError as exc:
+        print(f"keyholder: cannot execute {command[0]!r}: {exc.strerror or exc}", file=sys.stderr)
+        return 127
+    return 127
+
+
 def run_doctor(socket_path: str) -> int:
     exit_code = 0
     for name, check_fn in build_doctor_checks(socket_path):
@@ -245,9 +279,7 @@ def main(argv: list[str] | None = None) -> int:
             command = extra[1:] if extra and extra[0] == "--" else extra
             if not command:
                 raise RuntimeError("run requires command after --")
-            data = request(args.socket, "POST", "/v1/run", {"grant":args.grant, "env_var":args.env_var, "ttl_seconds":args.ttl, "reason":args.reason, "profile":args.profile, "command":command})
-            sys.stdout.write(data.get("stdout", "")); sys.stderr.write(data.get("stderr", ""))
-            return int(data.get("exit_code", 0))
+            return run_command(args.socket, args, command)
         elif args.cmd in ("grafana-projects", "grafana-import"):
             if extra:
                 raise RuntimeError(f"{args.cmd} takes no arguments other than --profile")

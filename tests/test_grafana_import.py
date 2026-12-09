@@ -137,8 +137,6 @@ def test_operations_are_not_grants_and_grants_are_not_operations(tmp_path):
     for name in ("grafana_import", "grafana_projects", "grafana-import"):
         with pytest.raises(Exception, match="is not available"):
             server.handle_issue(cfg, "hermes", {"grant": name, "reason": "x"})
-        with pytest.raises(Exception, match="is not available"):
-            server.handle_run(cfg, "hermes", {"grant": name, "reason": "x", "command": ["true"], "env_var": "X"})
     # a grant carrying an operation's name does not authorize the operation
     cfg_no_ops = policy(tmp_path, operations=[])
     cfg_no_ops["callers"]["hermes"]["profiles"]["default"]["grants"] = [{"name": "grafana_import", "provider": "fake"}, {"name": "grafana_projects", "provider": "fake"}]

@@ -29,6 +29,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **The daemon no longer executes caller-supplied commands.** `POST /v1/run`
+  spawned the caller's argv inside `keyholder.service` as the `keyholder` user,
+  so any caller holding any grant could read the Bitwarden machine-account
+  token (`/run/credentials/keyholder.service/bws-access-token`), other provider
+  material, the lease database, and the audit log. `POST /v1/run` now returns
+  `410 Gone` without parsing the body, issuing, or spawning anything.
+  `keyholder run` keeps its interface but issues through `POST /v1/issue`
+  (`client_run: true` returns the provider's env mapping) and `exec`s the
+  command locally as the caller, with the credential only in the child's
+  environment; exit status and signals are the command's own. Issue audit
+  events now carry `via: "issue"` or `via: "cli-run"`.
+  **After deploying, rotate the BWS machine-account access token** because it
+  was reachable by every grantee on hosts running an older daemon: revoke the
+  old token in Bitwarden, then replace the credential with
+  `systemd-creds encrypt --name=bws-access-token NEWFILE /etc/keyholder/bws-access-token.cred`
+  and `systemctl restart keyholder.service`. Re-running `install.sh` does not
+  replace an existing `.cred`. Treat secrets the read machine account can reach
+  as exposed and rotate them after the new daemon is live. Older CLIs
+  calling `/v1/run` get a 410 telling them to upgrade.
 - Lease revocation now verifies that the requesting Unix caller owns the
   lease before changing it.
 - Proxy upstreams require HTTPS unless a grant explicitly opts into insecure

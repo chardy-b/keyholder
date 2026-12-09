@@ -32,8 +32,8 @@ Deployable and tested end-to-end today for GitHub App tokens (read and write). A
 1. A caller connects to `/run/keyholder/keyholder.sock`.
 2. The daemon reads the caller's Linux uid via `SO_PEERCRED` and resolves it to a username.
 3. The username is looked up in `policy.yaml` to determine which **grants** the caller may request.
-4. When the caller asks to `issue` (or `run`) a grant, the daemon resolves any long-lived material via the Bitwarden Secrets Manager CLI (`bws`), asks the appropriate **provider** to mint a short-lived credential, records a **lease** in SQLite, appends an **audit event**, and returns the credential.
-5. Callers who prefer never to see the token can use `keyholder run <grant> --env VAR -- <cmd>` — the daemon spawns the child with `VAR` set in its environment, so the token exists only in that subprocess's memory.
+4. When the caller asks to `issue` a grant (directly or via `keyholder run`), the daemon resolves any long-lived material via the Bitwarden Secrets Manager CLI (`bws`), asks the appropriate **provider** to mint a short-lived credential, records a **lease** in SQLite, appends an **audit event**, and returns the credential.
+5. Callers who prefer never to see the token can use `keyholder run <grant> --env VAR -- <cmd>` — the CLI issues the credential, then `exec`s `<cmd>` **in the caller's own process, as the caller's uid**, with `VAR` set only in that command's environment. The token is never printed or placed in argv. The daemon never executes caller-supplied commands; the old `POST /v1/run` endpoint returns `410 Gone`.
 6. For `local_proxy` grants, the caller receives only a `khcap_…` capability. Requests sent to the loopback proxy with that capability are method- and route-checked, then forwarded with the real upstream bearer credential substituted inside the daemon.
 
 ## Providers
@@ -301,7 +301,8 @@ keyholder doctor
 - **Authorization is Unix-native.** No shared secrets, API keys, or JWTs between caller and daemon. Just `SO_PEERCRED` plus filesystem permissions on the socket.
 - **Least privilege at every layer.** Grants are per-caller, per-profile, with a hard `max_ttl_seconds` cap and per-provider scope constraints (GitHub App permissions, AWS role ARNs, allowed proxy routes).
 - **Short-lived by default.** Tokens are minted with an expiry; leases are recorded so any credential can be revoked immediately without rotating the upstream key.
-- **Audit-first.** Every `grants`, `issue`, `run`, and `revoke` request writes a JSONL record to `/var/log/keyholder/audit.jsonl`. Fields matching secret-like names (`access_token`, `private_key`, `upstream_api_key`, `*_secret`, `*_token`) are rejected at write time, so a code bug can't leak a value into the log.
+- **The daemon never runs caller code.** It only mints credentials and forwards fixed, policy-defined requests. `keyholder run` executes the command client-side as the caller, so a grantee cannot use the daemon's identity to read the Bitwarden machine-account token, other credentials, the lease database, or the audit log. (Before this change `POST /v1/run` spawned the caller's argv inside `keyholder.service`; any grantee could read the BWS access token from `/run/credentials/keyholder.service/` — rotate that token on any host that ran an older daemon.)
+- **Audit-first.** Every `grants`, `issue`, and `revoke` request writes a JSONL record to `/var/log/keyholder/audit.jsonl`. Fields matching secret-like names (`access_token`, `private_key`, `upstream_api_key`, `*_secret`, `*_token`) are rejected at write time, so a code bug can't leak a value into the log. Issues made by `keyholder run` are recorded with `"via":"cli-run"`; direct issues with `"via":"issue"`.
 - **Secretless static-key forwarding.** When explicitly enabled, the proxy binds only to an explicit loopback IP, accepts opaque expiring capabilities, checks exact methods and routes, rejects ambiguous HTTP framing and duplicate headers, strips caller authorization and both static and `Connection`-nominated hop-by-hop headers, disables redirects, and writes an audit attempt before dispatch plus exactly one completion/failure event without recording either credential. HTTPS upstreams are required unless insecure HTTP is explicitly enabled with the literal boolean `true` for controlled local testing. Request/response sizes, concurrent workers, total downstream request duration, and total upstream duration are bounded. The credential-bearing upstream operation runs in a short-lived worker process so an absolute deadline can terminate a trickling connection.
 - **Systemd hardening.** `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `MemoryDenyWriteExecute`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, `LockPersonality`.
 
@@ -320,8 +321,7 @@ The full test suite covers policy parsing, lease persistence, audit-log sanitiza
 The next meaningful gaps are:
 
 1. **Streaming proxy responses** — the local proxy currently buffers request and response bodies. Add transparent streaming, including SSE, while preserving body limits, audit semantics, revocation checks, and header sanitization.
-2. **Run-as-caller** — today `keyholder run` executes the child subprocess as the daemon's own user (`keyholder`), which means CLIs that need caller-owned config (`gh`, `git` with your SSH keys, `aws` with your `~/.aws`) can't find it. Works fine for env-only tools like `curl`. Fixing this cleanly needs either a small setuid helper or a redesign that hands the token back with an exec envelope.
-3. **Richer proxy authentication adapters** — bearer injection is implemented. Header-key, query-key, request-signing, and protocol-specific adapters remain future work.
+2. **Richer proxy authentication adapters** — bearer injection is implemented. Header-key, query-key, request-signing, and protocol-specific adapters remain future work.
 
 Other niceties: `GET /v1/leases` + `keyholder leases` for visibility, `SIGHUP` policy reload, cleanup of expired SQLite lease rows, and a socket-activated systemd unit.
 

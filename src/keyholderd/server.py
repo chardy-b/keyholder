@@ -8,7 +8,6 @@ import os
 import re
 import socket
 import socketserver
-import subprocess
 import grp
 import threading
 import time
@@ -62,7 +61,7 @@ def handle_grants(config: dict[str, Any], caller: str, profile: str = "default")
     return {"grants":[{"name":g["name"], "provider":g["provider"], "max_ttl_seconds":g.get("max_ttl_seconds", g.get("ttl_seconds", 0)), "default_ttl_seconds":g.get("ttl_seconds", 0)} for g in grants]}
 
 
-def _issue_credential(config: dict[str, Any], caller: str, profile: str, grant_name: str, ttl_seconds: int | None, reason: str) -> tuple[Any, Any, int]:
+def _issue_credential(config: dict[str, Any], caller: str, profile: str, grant_name: str, ttl_seconds: int | None, reason: str, via: str = "issue") -> tuple[Any, Any, int]:
     if not reason:
         raise ServerError("reason is required", 400)
     grant = get_grant(config, caller, profile, grant_name)
@@ -95,29 +94,22 @@ def _issue_credential(config: dict[str, Any], caller: str, profile: str, grant_n
             grant_name=grant_name,
         )
 
-    write_audit_event(audit, {"event":"issue", "caller":caller, "profile":profile, "grant":grant_name, "provider":cred.provider, "ttl_seconds":ttl, "lease_id":lease.lease_id, "reason":reason, "scope_summary":cred.scope_summary})
+    write_audit_event(audit, {"event":"issue", "caller":caller, "profile":profile, "grant":grant_name, "provider":cred.provider, "ttl_seconds":ttl, "lease_id":lease.lease_id, "reason":reason, "scope_summary":cred.scope_summary, "via":via})
     return cred, lease, ttl
 
 
 def handle_issue(config: dict[str, Any], caller: str, request: dict[str, Any]) -> dict[str, Any]:
-    cred, lease, _ttl = _issue_credential(config, caller, request.get("profile", "default"), request["grant"], request.get("ttl_seconds"), request.get("reason", ""))
-    return {"token_type":cred.token_type, "access_token":cred.display_token, "expires_at":cred.expires_at.isoformat(), "lease_id":lease.lease_id, "provider":cred.provider, "scope_summary":cred.scope_summary}
+    # `keyholder run` asks for the provider's env mapping and execs the command
+    # itself, as the caller; the daemon never runs caller-supplied commands.
+    client_run = request.get("client_run") is True
+    cred, lease, _ttl = _issue_credential(config, caller, request.get("profile", "default"), request["grant"], request.get("ttl_seconds"), request.get("reason", ""), via="cli-run" if client_run else "issue")
+    out = {"token_type":cred.token_type, "access_token":cred.display_token, "expires_at":cred.expires_at.isoformat(), "lease_id":lease.lease_id, "provider":cred.provider, "scope_summary":cred.scope_summary}
+    if client_run:
+        out["env"] = dict(cred.env)
+    return out
 
 
-def handle_run(config: dict[str, Any], caller: str, request: dict[str, Any]) -> dict[str, Any]:
-    command = request.get("command")
-    if not isinstance(command, list) or not command or not all(isinstance(x, str) for x in command):
-        raise ServerError("command must be a non-empty string array", 400)
-    cred, lease, ttl = _issue_credential(config, caller, request.get("profile", "default"), request["grant"], request.get("ttl_seconds"), request.get("reason", ""))
-    env_var = request.get("env_var")
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"), "LANG": "C.UTF-8"}
-    env.update(cred.env)
-    if env_var and len(cred.env) == 1:
-        env[env_var] = next(iter(cred.env.values()))
-    completed = subprocess.run(command, capture_output=True, text=True, env=env, timeout=int(request.get("timeout_seconds", min(ttl, 300))))
-    lease_db, audit = _audit_paths(config)
-    write_audit_event(audit, {"event":"run", "caller":caller, "profile":request.get("profile", "default"), "grant":request["grant"], "provider":cred.provider, "ttl_seconds":ttl, "lease_id":lease.lease_id, "reason":request.get("reason", ""), "exit_code":completed.returncode})
-    return {"exit_code":completed.returncode, "stdout":completed.stdout, "stderr":completed.stderr, "lease_id":lease.lease_id, "expires_at":cred.expires_at.isoformat()}
+RUN_GONE_MESSAGE = "POST /v1/run was removed: keyholderd no longer executes commands. Upgrade the keyholder CLI; `keyholder run` now executes the command locally as the caller."
 
 
 def handle_revoke(config: dict[str, Any], caller: str, request: dict[str, Any]) -> dict[str, Any]:
@@ -254,10 +246,14 @@ class KeyholderHandler(BaseHTTPRequestHandler):
         if self.path in grafana_import.ROUTES:
             self._grafana(grafana_import.ROUTES[self.path])
             return
+        if self.path == "/v1/run":
+            # Refused before parsing the body or resolving any secret.
+            self.close_connection = True
+            self._send(410, {"error": RUN_GONE_MESSAGE})
+            return
         try:
             body = self._json_body(); caller = self._caller()
             if self.path == "/v1/issue": payload = handle_issue(self.server.config, caller, body)
-            elif self.path == "/v1/run": payload = handle_run(self.server.config, caller, body)
             elif self.path == "/v1/revoke": payload = handle_revoke(self.server.config, caller, body)
             else: self._send(404, {"error":"not found"}); return
             self._send(200, payload)

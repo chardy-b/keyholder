@@ -1,6 +1,10 @@
 # Hermes usage
 
-Prefer `keyholder run` so Hermes sees only command output, not credentials:
+Prefer `keyholder run` so Hermes sees only command output, not credentials.
+The CLI issues the credential and then `exec`s the command locally, as your own
+Unix user, with the variable set only in that command's environment; it inherits
+your working directory, environment, stdio, and exit status. The daemon never
+executes commands (`POST /v1/run` returns `410 Gone` — upgrade an old CLI).
 
 ```bash
 keyholder run github-readonly --env GITHUB_TOKEN --ttl 300 --reason "Inspect repository metadata" -- gh repo view OWNER/REPO --json name
@@ -16,7 +20,8 @@ Rules:
 
 - Do not ask Bitwarden directly for secrets.
 - Do not read `/etc/keyholder` files.
-- Do not print tokens unless the user explicitly requests it.
+- Do not print tokens unless the user explicitly requests it. The `run` child holds the
+  token in its environment, so do not run commands that echo it (`env`, `printenv`, `set -x`).
 - Use the narrowest grant and shortest TTL.
 - Prefer a provider that mints short-lived credentials. Static upstream keys must stay behind `local_proxy` capability tokens.
 
@@ -100,4 +105,3 @@ Endpoint references:
 - https://vercel.com/docs/rest-api/projects/add-a-domain-to-a-project
 - https://vercel.com/docs/rest-api/projects/retrieve-project-domains-by-project-by-id-or-name
 - https://vercel.com/docs/rest-api/deployments/list-deployments
->>>>>>> origin/main
