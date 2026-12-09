@@ -40,9 +40,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   command locally as the caller, with the credential only in the child's
   environment; exit status and signals are the command's own. Issue audit
   events now carry `via: "issue"` or `via: "cli-run"`.
-  **After deploying, rotate the BWS machine-account access token** (re-run
-  `packaging/install.sh --bws-token-file …` with a new token) because it was
-  reachable by every grantee on hosts running an older daemon. Older CLIs
+  **After deploying, rotate the BWS machine-account access token** because it
+  was reachable by every grantee on hosts running an older daemon: revoke the
+  old token in Bitwarden, then replace the credential with
+  `systemd-creds encrypt --name=bws-access-token NEWFILE /etc/keyholder/bws-access-token.cred`
+  and `systemctl restart keyholder.service`. Re-running `install.sh` does not
+  replace an existing `.cred`. Treat secrets the read machine account can reach
+  as exposed and rotate them after the new daemon is live. Older CLIs
   calling `/v1/run` get a 410 telling them to upgrade.
 - Lease revocation now verifies that the requesting Unix caller owns the
   lease before changing it.
