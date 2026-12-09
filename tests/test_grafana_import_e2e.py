@@ -154,9 +154,10 @@ def test_unauthorized_caller_is_denied_and_audited(env, capsys):
 
 
 def test_issue_and_run_cannot_reach_the_operations(env):
-    for route, body in (("/v1/issue", {"grant": "grafana_import", "reason": "x"}), ("/v1/run", {"grant": "grafana_import", "reason": "x", "command": ["id"], "env_var": "X"})):
-        with pytest.raises(RuntimeError, match="not available"):
-            cli.request(env["sock"], "POST", route, body)
+    with pytest.raises(RuntimeError, match="not available"):
+        cli.request(env["sock"], "POST", "/v1/issue", {"grant": "grafana_import", "reason": "x"})
+    with pytest.raises(RuntimeError, match="no longer executes commands"):
+        cli.request(env["sock"], "POST", "/v1/run", {"grant": "grafana_import", "reason": "x", "command": ["id"], "env_var": "X"})
     assert not env["ssh_calls"]
 
 

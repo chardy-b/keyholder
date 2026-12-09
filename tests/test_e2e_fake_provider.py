@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -22,8 +23,14 @@ def test_e2e_fake_provider(tmp_path, capsys):
         assert cli_main(["--socket", sock, "issue", "fake", "--ttl", "30", "--reason", "e2e", "--format", "json"]) == 0
         issued = json.loads(capsys.readouterr().out)
         assert issued["access_token"] == "fake-temporary-token"
-        assert cli_main(["--socket", sock, "run", "fake", "--env", "FAKE_TOKEN", "--ttl", "30", "--reason", "e2e", "--", sys.executable, "-c", "import os; print(os.environ['FAKE_TOKEN'])"]) == 0
-        assert "fake-temporary-token" in capsys.readouterr().out
+        # `run` execs the command in the caller's own process: real subprocess.
+        check = "import os,sys; print(os.getuid()); sys.exit(7 if os.environ['MY_TOKEN'] == 'fake-temporary-token' else 1)"
+        proc = subprocess.run([sys.executable, "-m", "keyholderd.cli", "--socket", sock, "run", "fake", "--env", "MY_TOKEN", "--ttl", "30", "--reason", "e2e", "--", sys.executable, "-c", check], capture_output=True, text=True, timeout=60, env={k: v for k, v in os.environ.items() if k != "MY_TOKEN"})
+        assert proc.returncode == 7, proc.stderr
+        assert proc.stdout.strip() == str(os.getuid())
+        assert "fake-temporary-token" not in proc.stdout + proc.stderr
+        runs = [json.loads(line) for line in (tmp_path/"audit.jsonl").read_text().splitlines()]
+        assert runs[-1]["event"] == "issue" and runs[-1]["via"] == "cli-run"
         assert (tmp_path/"audit.jsonl").exists()
         assert (tmp_path/"leases.db").exists()
     finally:

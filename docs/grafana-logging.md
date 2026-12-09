@@ -26,11 +26,11 @@ loki.process "keyholder" {
 }
 ```
 
-Audit events are append-only JSONL at `/var/log/keyholder/audit.jsonl`; configure a separate file target if you want searchable audit records. Secret-like fields are rejected before writes, and provider token values are never sent to the audit log.
+Audit events are append-only JSONL at `/var/log/keyholder/audit.jsonl`; configure a separate file target if you want searchable audit records. Secret-like fields are rejected before writes, and provider token values are never sent to the audit log. `keyholder run` executes commands client-side, so there is no separate `run` event: its credential issue is recorded as `event="issue"` with `via="cli-run"` (older daemons wrote `event="run"`).
 
 Suggested Loki queries:
 
 ```logql
 {job="keyholder", level="ERROR"}
-{filename="/var/log/keyholder/audit.jsonl"} | json | event="run"
+{filename="/var/log/keyholder/audit.jsonl"} | json | event="issue" | via="cli-run"
 ```
